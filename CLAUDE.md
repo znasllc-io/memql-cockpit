@@ -162,182 +162,15 @@ exactly one `memql`.
 
 ## Local apps as execution surfaces
 
-The worker can delegate a planner Task to an app the user **already pays
-for** -- Claude Code or Codex -- running on this machine, with MemQL's tools
-reachable from inside it over MCP. The engine half is memql#4358; the
-canonical record is the engine's
-`docs/public/operate/local-apps.md`. `docs/local-apps.md` here covers the
-machine side.
+The engine delegates to Codex app-server or headless Claude Code. Cockpit
+fetches the session's UTCP manual and executes native HTTP tools using the
+current delegated bearer. Codex exposes native dynamic tools; Claude uses a
+worker-mediated request and resume cycle. Provider processes receive the
+manual's tool schemas, while the credential stays in worker memory. Model-only
+sessions skip tool discovery.
 
-- **`internal/worker/apps`** detects `claude` / `codex` on PATH, their
-  versions and their auth state, and the worker reports the inventory on
-  `Register` and **every** `Heartbeat`. The engine derives `app:<id>` routing
-  labels from it and has no other way to learn any of it. **Which PATH** is
-  the worker's own, extended once at start by `ensureServicePath`
-  (`servicepath.go`): a LaunchAgent gets launchd's four system directories
-  and nothing else, which found no app an installer put in `~/.local/bin`
-  or `/opt/homebrew/bin`. The app directories are APPENDED, never
-  prepended (the worker runs `launchctl`/`plutil` by bare name), and every
-  plist writer writes the same PATH. `ResolveSpec` returns the path it
-  resolved, so a session starts the very binary the inventory reported.
-- **`internal/worker/appsession`** runs the sessions:
-  `AppSessionStart / Chunk / Control / End`, kinds `run` / `open` / `attach`,
-  plus the MCP config writer, the Library pull/push, and the platform launch
-  paths.
-- **`internal/worker/harness`** drives each app through its OWN protocol
-  (memql#5096's cockpit half): `claude-headless`, `codex-app-server`, and
-  `codex-mcp` as the fallback. It replaced a parser for terminal output.
-
-**A SESSION IS A SEQUENCE OF TURNS**, and that shape is forced rather than
-chosen: neither app offers a process you can keep feeding. Claude Code is one
-prompt per process resumed by `session_id`; Codex takes one turn per
-app-server request. An `AppSessionControl` with `action="message"` starts the
-next turn. It also makes credential renewal honest -- the replacement lands
-when the next process starts, rather than pretending to reach a running one.
-
-**THE HARNESS IS PER MACHINE, NOT PER APP ID.** Two harnesses answer to
-`codex`, and only this machine can run `codex app-server --help` to find out
-which. `apps.Specs()` carries the FLOOR (`codex-mcp`); `Detector.ResolveSpec`
-is what upgrades it, and the session runner must use that rather than
-`apps.SpecFor` or it drives every Codex through the fallback. Codex's MCP
-config travels as `CODEX_HOME` in the environment and Claude Code's as
-`--mcp-config`; getting that backwards leaves one of them with no tools and
-no error.
-
-**`codex mcp-server` reports no usage and cannot constrain output**, and both
-are reported as absent rather than guessed -- its own token events are
-documented as "accumulated, estimated, or replayed", and its tool schema is
-`additionalProperties: false`, so an invented output-schema argument is
-REFUSED rather than ignored.
-
-Four rules here are load-bearing, and each is the kind that fails silently:
-
-1. **`signed_in=false` beats a guess.** A routing label needs `allowed` AND
-   `signed_in`, so the router cannot pick a machine that would then refuse.
-   Every probe reports false when it cannot tell -- including on macOS, where
-   Claude Code's token is in the Keychain and the worker must not read it (a
-   LaunchAgent raising a Keychain prompt is the same hazard the credential
-   store already avoids).
-2. **`apps_present` is always true on the beat.** proto3 cannot distinguish an
-   empty repeated field from an absent one; `false` means "this build does not
-   report apps", which is wrong for a machine that just uninstalled one.
-3. **App consent is default-deny, PER CLUSTER** (`policy.yaml
-   apps.homes.<home>.allow`). An app session does what `workerHost.exec`
-   does, and a machine-wide list meant consent given for a local test
-   cluster reached production too -- the crossing the per-home tool consent
-   windows (#433) rule out. Each home gets its own inventory and its own
-   session gate; a cluster the block does not name is allowed NOTHING. The
-   retired machine-wide `apps.allow` is not read: it is reported as a
-   problem naming `memql worker apps --allow <app> --home <cluster>`, which
-   writes the entry (a textual edit, `inference.MergeList`) and removes the
-   old list. The block REPLACES on SIGHUP, so a `--deny` needs no restart.
-   An app present but unlisted is reported with `allowed=false` rather than
-   omitted -- the portal can then say "present, blocked" instead of
-   rendering it identically to "not installed".
-   The Linux/macOS enrollment installers explicitly grant installed Claude
-   Code and Codex for their named cluster through `worker apps --allow` before
-   starting the service. Repeating an installer repeats that grant; `--no-apps`
-   preserves existing permissions. Discovery/heartbeats never grant consent.
-4. **The MCP config file is deleted on every exit path.** The per-run bearer
-   **cannot be revoked** (the engine's verify path is JWKS-only and DB-free),
-   so deletion is the security control, not housekeeping. A `defer` is not
-   enough: every write is recorded in a ledger under the state dir, and
-   `appsession.Sweep` clears what a SIGKILL left behind at the next start.
-
-**AN EMPTY `AppSessionStart.workspace` IS THE MACHINE'S CHOICE**, never a
-refusal: the engine cannot know a path here. `appsession/workspace.go` makes
-`<fs.workspace_root or the platform data dir>/<home>/<run_id or session_id>`,
-passes it through `CheckWorkspace` like an engine-named path, and removes it
-at End only when it was keyed by the session -- and not when the push failed
-or the kind is `open` (kept, logged). Never under `~/.memql` (tokens,
-consent). Read the RESOLVED workspace (`session.workspace`), not the start's
-field: the start's is empty for a chosen directory, and the output push reading
-it pushes nothing the app made.
-
-**THE WORKSPACE IS THE APP'S WRITE GRANT** (`appsession/protected.go`): any
-workspace, engine-named or chosen, that is, contains or lies inside the
-worker's own files (`sessionWorkerPaths`: the config dir, state, token file,
-consent socket) or an `fs.deny` entry is refused -- `CheckPath` alone accepts
-`$HOME` and `/`. The same paths reach the app as `harness.Spec.DenyPaths`,
-denied for READING too: without them the sandbox confines writes alone.
-
-**CLAUDE CODE'S PERMISSIONS ARE IN THE ARGV, NOT IN ~/.claude**
-(`claudeGrantArgs`): `--setting-sources=` (no settings file),
-`--strict-mcp-config`, `--permission-mode dontAsk`, `--allowedTools
-"Edit(/**) Read(/**) mcp__memql"`, `--disallowedTools` with a bare
-`Read(//path) Edit(//path)` per deny path (no `/**`: the Linux sandbox
-expands or skips a glob), and the sandbox inline via `--settings` with the
-same paths as `filesystem.denyRead`/`denyWrite`.
-Bash has no rule -- the sandbox's auto-allow is its only approval, so a
-command the sandbox did not take has none. `--tools` is NOT passed: it would
-drop ToolSearch, which loads deferred MCP tools. Every flag before `--`.
-`CLAUDE_CODE_CERT_STORE=bundled,system` is pinned per turn (mkcert CA), and an
-init event reporting MemQL's server `failed`/`needs-auth` stops the turn;
-`pending` does not.
-
-**The app-server's frames carry no `"jsonrpc"` header** -- its README
-says so, and none of a real 0.153.4 turn's lines has one -- so
-`jsonrpcConn.route` recognises a frame by its shape (`rpcMessage.isFrame`:
-the header, or a method, or an id with a result or an error). Requiring the
-header dropped the answer to `initialize` as stray output and hung every
-app-server session at Start while fakes that added it passed: a fake here
-must print what the real binary prints, header included or not.
-
-`usage.known=false` when the app reported nothing, and `exit_code` passes
-through unnormalised -- the engine records the first as billing "unknown" and
-reads the second as a failed run.
-
-**A LEVEL IS TRANSLATED ON THE MACHINE** (epic memql-cockpit#436, the cockpit
-half of the engine's 2026-09-13 recording-and-learning record, epic A, D8/D9).
-`AppSessionStart.level` carries core/airoute's word -- `fast`, `strong`,
-`reasoning`, `embeddings` -- and `internal/worker/harness/levels.go` turns it
-into the app's own knobs: Claude Code `--model`/`--effort` by alias (haiku /
-sonnet high / opus xhigh), Codex `model_reasoning_effort` only (low / medium /
-high; no model, because Codex has no tier aliases and its catalogue is per
-account). `policy.yaml apps.levels` overrides a row. `memql worker apps`
-prints the effective table. Five rules, each of which fails silently:
-
-1. **The vocabulary is the engine's package, not a copy.** `harness` imports
-   `core/airoute` (stdlib-only), so a rename fails at the pin bump instead of
-   refusing every session afterwards. `embeddings` NEVER runs through an app
-   (D10), an undefined word refuses, and an empty level is the app's own
-   defaults -- nothing else falls back to defaults.
-2. **Report, never request.** `AppSessionEnd.model/effort` are what the APP
-   stated (Claude Code: `modelUsage`; Codex: the thread's settings, a
-   `model/rerouted`, `session_configured`), and empty when it said nothing.
-   Claude Code states NO effort anywhere (verified 2.1.270), so its effort is
-   always empty -- copying `--effort` there would record the request as a
-   measurement. Codex echoes even a model nothing answers to, so its settings
-   are reported only for a turn that completed or reported spend.
-3. **`CheckKnobs` exists because Claude Code IGNORES an effort it does not
-   know** (a stderr warning, exit 0). The check runs on the built-in table (a
-   test), on every `apps.levels` entry when the file is read, and in every
-   harness's `Start` before anything forks.
-4. **`apps.levels` is NOT default-deny.** Absent means the built-in table; an
-   entry replaces its row WHOLE; the block REPLACES on SIGHUP. An entry the
-   app would misread REFUSES its level with the policy's sentence -- never a
-   fallback to the built-in row it was written to replace, and the refused
-   row leaves the table the harness sees. Entries no session can reach
-   (unknown app, `fastt`, `embeddings`) are logged, not refused. The block is
-   read from its `yaml.Node`, NOT a typed decode: a typed decode drops an
-   unknown key (`efort`) silently and fails the WHOLE file on a shorthand
-   (`reasoning: opus`) -- and a worker that cannot parse policy.yaml runs on
-   defaults that allow no app. Keep it a node walk.
-5. **The level is resolved before any side effect.** The session refuses it
-   before writing the bearer, pulling inputs or opening a transcript, and the
-   harness resolves the same table again in `Start` with the same function.
-   The `open` kind reads no level: a person picks their own model. An
-   attach through `codex-mcp` cannot take one at all (`codex-reply` declares
-   no configuration), so `harness.CheckResume` refuses it rather than let
-   the transcript claim a level the app never received.
-
-**The memql#5096 app-session fields are mapped** (memql-cockpit#444): the
-follow-up is `AppSessionControl.prompt` (never `reason`), the schema is
-`AppSessionStart.response_schema_json`, the answer is
-`AppSessionEnd.result_json` (the `memql.app_session.result` chunk is gone),
-and `Register.app_descriptors` says which harness drives each app. The pin
-carried all four for a week before anything read them -- when a pin bump
-lands a field, grep for the stand-in the same commit.
+The full operational description, session modes, recording, provider settings,
+credential renewal and troubleshooting are in [local Apps](docs/local-apps.md).
 
 ## Local models on the fleet
 
@@ -858,10 +691,10 @@ machine's side. Operator doc: [docs/local-apps.md](docs/local-apps.md).
 
 **One shape, normalized HERE, so the engine never parses a vendor
 format.** `memql.app_session.action` carries `seq, turn, id, parentId?,
-tool, appTool, args, argsDigest?, argsOmitted?, cwd, command?, mcp?, url?,
+tool, appTool, args, argsDigest?, argsOmitted?, cwd, command?, utcp?, url?,
 query?, exitCode?, isError?, resultType?, resultDigest?, contents?,
 incomplete?`; `tool` is the closed set exec / fs_read / fs_write / fetch /
-mcp / agent / other.
+utcp / agent / other.
 `agent` is the app's own bookkeeping (known to touch nothing); `other` is
 unclassified and its effects are UNKNOWN -- guessing `agent` for a tool
 that sent a notification would let a replay skip it. No proto change:
@@ -893,19 +726,9 @@ Only the conversation's own item types are left out (`codexNonCallItems`).
 **The harness names files; the SESSION decides what leaves the machine.**
 Contents are read when the call completes, only if it succeeded, only if
 the path resolves (symlinks followed) inside the workspace and outside
-the scaffolding (`.mcp.json` with the per-run bearer, `.memql-session/`,
-a moved-aside config, the `.memql-mcp-*` temp file the bearer is written
-through), and only a regular file checked on the OPEN descriptor
-(`O_NONBLOCK|O_NOFOLLOW`, so a pipe cannot hang the session). The check
-is repeated on the file that OPENED -- `/proc/self/fd` on Linux,
-re-resolve plus `os.SameFile` elsewhere -- because a directory swapped for
-a link between the check and the open is followed. The configuration files
-and every directory up to the workspace are also matched BY IDENTITY,
-because a hard link to the bearer's file or a Mac's case-insensitive
-`.MCP.json` is a second name no string compare sees. (A hard link to some
-other file under `.memql-session/` is an ordinary file; the credential scan
-still applies to it.) The write rule and the digest cache use the path that
-OPENED, not the one checked.
+the workspace's private session scaffold and settings backups, symlinks outside
+the workspace and files containing a current or previous session credential.
+The current UTCP worker keeps the cluster credential in memory.
 
 **A READ NEVER SENDS MORE OF A FILE THAN THE APP ALREADY DID.** A READ's
 bytes travel only when they equal what the app's own result already carried

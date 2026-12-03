@@ -113,7 +113,7 @@ func appsToProto(inventory []apps.Info) []*memqlv1.AppInfo {
 // is how a cockpit that predates the field looks, and refusing on silence
 // would take structured answers away from every machine that had not
 // upgraded. That makes sending one the only way this machine can say no --
-// and the codex-mcp fallback, which cannot constrain an answer, needs to.
+// and the codex-app-server fallback, which cannot constrain an answer, needs to.
 //
 // They ride REGISTER ONLY, which the engine accepts once per stream, so a
 // harness this machine gains mid-connection (a Codex upgraded to one with

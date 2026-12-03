@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/znasllc-io/memql-cockpit/internal/worker/harness"
+	"github.com/znasllc-io/memql-cockpit/internal/worker/processprobe"
 )
 
 // Detector reports the local app inventory. Safe for concurrent use; the
@@ -39,6 +42,9 @@ type Detector struct {
 	// VersionTTL is how long a probed version is reused. Defaults to
 	// DefaultVersionTTL.
 	VersionTTL time.Duration
+	// Readiness is what has been measured about each app (readiness.go). Nil
+	// reports only what the files say.
+	Readiness ReadinessSource
 
 	mu           sync.Mutex
 	cache        map[string]versionEntry
@@ -134,6 +140,8 @@ func (d *Detector) runVersion(ctx context.Context, bin string, args []string) (s
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	processprobe.Configure(cmd)
+	defer processprobe.Terminate(cmd)
 	// WaitDelay bounds the wait for the OUTPUT as well as the exit. An app
 	// behind a version-manager shim can leave a child holding stdout open
 	// after the probe itself has answered, and Output would otherwise wait
@@ -157,7 +165,10 @@ func (d *Detector) runProbe(ctx context.Context, bin string, args []string) erro
 	// The output is not the answer -- a help text and a silent success
 	// are the same yes -- and leaving a pipe nobody drains is how a
 	// chatty app blocks on a full buffer and takes the heartbeat with it.
-	return exec.CommandContext(ctx, bin, args...).Run()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	processprobe.Configure(cmd)
+	defer processprobe.Terminate(cmd)
+	return cmd.Run()
 }
 
 // Detect returns the inventory to report, sorted by id.
@@ -191,22 +202,50 @@ func (d *Detector) Detect(ctx context.Context, allow []string) []Info {
 		// codex-app-server" instead of rendering the row identically to
 		// "not installed".
 		resolved := d.resolveHarness(ctx, spec, path)
-		out = append(out, Info{
+		info := Info{
 			Id:               spec.ID,
 			Version:          Truncate(d.version(ctx, spec, path)),
 			SignedIn:         state.signedIn,
 			Subscription:     NormalizeSubscription(state.subscription),
-			Allowed:          allowed[spec.ID],
+			Allowed:          allowed[spec.ID] && resolved.Harness != "",
 			Harness:          resolved.Harness,
 			StructuredResult: resolved.StructuredResult,
 			FollowUps:        resolved.FollowUps,
-		})
+			InferenceOnly:    resolved.InferenceOnly,
+			SignIn:           spec.ID == IDClaudeCode || resolved.Harness == HarnessCodexAppServer,
+		}
+		if d.Readiness != nil {
+			if report, ok := d.Readiness.Report(spec.ID); ok {
+				info.applyReadiness(report)
+			}
+		}
+		out = append(out, info)
 	}
 	// Stable order. The engine sorts by id anyway, but an unstable one
 	// here would rewrite the registration row on every beat for no
 	// actual change.
 	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
 	return out
+}
+
+// applyReadiness lays what was measured over what the files said.
+//
+// MEASURED BEATS THE FILE, IN BOTH DIRECTIONS. A signed-out answer clears
+// SignedIn, because an expired login leaves its files in place, and doing it here
+// gives an engine that predates readiness the right answer too. An app that
+// answered has a login whatever the files say, which is the macOS case probeAuth
+// states plainly: a token in the Keychain and no account record.
+func (i *Info) applyReadiness(report ReadinessReport) {
+	i.Readiness = report.State
+	i.ReadinessCheckedAt = report.CheckedAt
+	i.UsageResetsAt = report.ResetsAt
+	i.ReadinessDetail = Truncate(report.Detail)
+	switch report.State {
+	case harness.ReadinessSignedOut:
+		i.SignedIn = false
+	case harness.ReadinessReady, harness.ReadinessOutOfUsage:
+		i.SignedIn = true
+	}
 }
 
 // ResolveSpec returns the spec for one app id with its harness resolved
@@ -262,22 +301,14 @@ func (d *Detector) Version(ctx context.Context, id string) string {
 	return Truncate(d.version(ctx, spec, path))
 }
 
-// resolveHarness returns spec with its harness fields settled for the
-// binary at path.
-//
-// A probe that fails for ANY reason -- no such subcommand, a timeout, a
-// binary that will not execute -- leaves the floor in place. The two
-// directions of that error do not cost the same: driving an
-// app-server-capable Codex through the mcp-server tools loses usage
-// numbers and structured answers, while driving an old Codex through a
-// protocol it does not have kills the session at Start, after the engine
-// has already committed a turn to this machine.
 func (d *Detector) resolveHarness(ctx context.Context, spec Spec, path string) Spec {
 	upgraded, probe, ok := spec.harnessUpgrade()
 	if !ok {
 		return spec
 	}
 	if !d.harnessUpgraded(ctx, spec.ID, path, probe) {
+		spec.Harness = ""
+		spec.StructuredResult, spec.FollowUps, spec.InferenceOnly = false, false, false
 		return spec
 	}
 	return upgraded

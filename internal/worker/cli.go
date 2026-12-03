@@ -384,7 +384,6 @@ func handleRun(args []string) {
 	var (
 		fleet  *Fleet
 		runner *Runner
-		// stopSessions is invoked on SIGTERM so MCP configs die with us.
 		stopSessions func(string)
 	)
 
