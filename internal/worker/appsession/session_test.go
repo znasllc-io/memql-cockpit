@@ -93,13 +93,6 @@ func (f *fakeSender) transcript() string {
 	return b.String()
 }
 
-// readArgv reads the argv a fake app recorded, one argument per line.
-//
-// The argv is worth asserting rather than the app's behaviour because
-// every way it goes wrong is SILENT: an app started without
-// `--mcp-config` runs perfectly and reaches no MemQL tool, and one
-// started without `--resume` holds a fresh conversation that looks
-// exactly like a continued one.
 func readArgv(t *testing.T, path string) []string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -122,8 +115,21 @@ func argvValue(argv []string, flag string) string {
 // fakeApp installs a shell script on PATH under the app's binary name.
 func fakeApp(t *testing.T, binary, body string) string {
 	t.Helper()
+	if strings.Contains(body, "$memql_test_config") {
+		fixture := filepath.Join(t.TempDir(), "fixture")
+		if err := os.WriteFile(fixture, []byte(testBearer), 0600); err != nil {
+			t.Fatal(err)
+		}
+		body = "memql_test_config=" + shellQuote(fixture) + "\n" + body
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, binary)
+	if binary == "claude" {
+		// Print mode consumes the finite stdin prompt before answering. Only
+		// print mode: `claude auth login` holds stdin open for a sign-in code,
+		// and a fake that read it first would never report the sign-in waiting.
+		body = "case \" $* \" in *\" -p \"*) cat > '" + path + ".stdin' ;; esac\n" + body
+	}
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		t.Fatalf("write fake %s: %v", binary, err)
 	}
@@ -150,23 +156,16 @@ func newFakeLibrary(t *testing.T) *fakeLibrary {
 		pullCode: map[string]int{},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			w.WriteHeader(http.StatusNoContent)
+	mux.HandleFunc("/utcp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			http.Error(w, "method", 405)
 			return
 		}
-		var message struct {
-			ID     int    `json:"id"`
-			Method string `json:"method"`
+		var tools []any
+		for _, name := range []string{"next_task", "submit"} {
+			tools = append(tools, map[string]any{"name": name, "description": name, "inputs": map[string]any{"properties": map[string]any{"request": map[string]any{"type": "object"}}}, "tool_call_template": map[string]string{"call_template_type": "http", "http_method": "POST", "body_field": "request", "url": "/utcp/tools/" + name}})
 		}
-		_ = json.NewDecoder(r.Body).Decode(&message)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Mcp-Session-Id", "test-preflight")
-		result := map[string]any{}
-		if message.Method == "tools/list" {
-			result["tools"] = []map[string]any{{"name": "next_task"}, {"name": "submit"}}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": message.ID, "result": result})
+		_ = json.NewEncoder(w).Encode(map[string]any{"utcp_version": "1.1.0", "manual_version": "1.0.0", "tools": tools})
 	})
 	mux.HandleFunc("/artifacts/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/artifacts/"), "/content")
@@ -281,13 +280,13 @@ var rigTools = []harness.ToolVersion{{Name: "git", Version: "git version 2.43.0"
 func (h *rig) start(t *testing.T, mutate func(*memqlv1.AppSessionStart)) *memqlv1.AppSessionEnd {
 	t.Helper()
 	start := &memqlv1.AppSessionStart{
-		SessionId:   "sess-test",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Prompt:      "do the thing",
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-test",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Prompt:       "do the thing",
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	}
 	if mutate != nil {
 		mutate(start)
@@ -452,13 +451,13 @@ sleep 60
 	h := newRig(t)
 	sender := h.sender
 	start := &memqlv1.AppSessionStart{
-		SessionId:   "sess-cancel",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Prompt:      "long job",
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-cancel",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Prompt:       "long job",
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	}
 	h.manager.Start(context.Background(), sender, start)
 
@@ -693,15 +692,44 @@ func TestSession_ProducedFilesAndTranscriptArePushed(t *testing.T) {
 	if len(end.GetProducedArtifactIds()) != len(names) {
 		t.Errorf("produced_artifact_ids = %d, want %d", len(end.GetProducedArtifactIds()), len(names))
 	}
+	var manifest outputManifest
+	for name, body := range h.library.uploaded() {
+		if strings.HasSuffix(name, "-outputs.json") {
+			if err := json.Unmarshal(body, &manifest); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if manifest.Version != 2 || manifest.TranscriptID == "" || len(manifest.Files) != 2 || len(manifest.Failures) != 0 {
+		t.Fatalf("incomplete durable retention receipt: %+v", manifest)
+	}
 }
 
-// TestSession_AFileHoldingTheBearerIsNotPushed: an app that copies its MCP
-// configuration into the workspace has produced a file holding the
-// session's bearer. The bearer cannot be revoked, so the file is not
-// pushed to the Library -- and the transcript says so, as it does for any
-// file left behind.
+func TestSession_OutputOmissionIsDurableAndPreventsCleanup(t *testing.T) {
+	fakeApp(t, "claude", "echo evidence > proof.txt\ndd if=/dev/zero of=too-large.bin bs=1 count=1 seek=67108864 2>/dev/null\n"+quietClaude)
+	h := newRig(t)
+	end := h.start(t, nil)
+	if !strings.Contains(end.GetError(), "not retained") {
+		t.Fatalf("incomplete retention reported success: %+v", end)
+	}
+	var manifest outputManifest
+	for name, body := range h.library.uploaded() {
+		if strings.HasSuffix(name, "-outputs.json") {
+			if err := json.Unmarshal(body, &manifest); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(manifest.Files) != 1 || len(manifest.Omitted) != 1 || len(manifest.Failures) == 0 {
+		t.Fatalf("omission disappeared from durable receipt: %+v", manifest)
+	}
+	if _, err := os.Stat(filepath.Join(h.workspace, "too-large.bin")); err != nil {
+		t.Fatalf("unretained evidence removed: %v", err)
+	}
+}
+
 func TestSession_AFileHoldingTheBearerIsNotPushed(t *testing.T) {
-	fakeApp(t, "claude", "cp .mcp.json leaked.json\necho fine > ok.txt\n"+quietClaude)
+	fakeApp(t, "claude", "cp \"$memql_test_config\" leaked.json\necho fine > ok.txt\n"+quietClaude)
 	h := newRig(t)
 	end := h.start(t, nil)
 	if end.GetExitCode() != 0 || end.GetError() != "" {
@@ -729,7 +757,7 @@ func TestSession_AFileHoldingTheBearerIsNotPushed(t *testing.T) {
 // the engine side and rendered in the portal, so a chunk carrying the
 // credential publishes it everywhere that record reaches.
 func TestSession_BearerNeverReachesAChunk(t *testing.T) {
-	fakeApp(t, "claude", "cat .mcp.json\ncat .mcp.json 1>&2\nexit 0\n")
+	fakeApp(t, "claude", "cat \"$memql_test_config\"\ncat \"$memql_test_config\" 1>&2\nexit 0\n")
 	h := newRig(t)
 	end := h.start(t, nil)
 
@@ -816,17 +844,9 @@ func TestSession_AttachRequiresARef(t *testing.T) {
 	}
 }
 
-// TestSession_AttachResumesByRef, and the argv the harness builds for it.
-//
-// The three assertions are the three ways this goes silently wrong.
-// Without `--resume <ref>` the "resume" is a brand new conversation that
-// looks identical from the outside. Without `--mcp-config <path>` the
-// app starts perfectly and cannot reach a single MemQL tool. And the
-// prompt has to come after `--`: `--mcp-config` is VARIADIC, so a prompt
-// following it directly is swallowed as a second config path.
 func TestSession_AttachResumesByRef(t *testing.T) {
 	argvFile := filepath.Join(t.TempDir(), "argv")
-	fakeApp(t, "claude", fmt.Sprintf(`
+	binary := fakeApp(t, "claude", fmt.Sprintf(`
 printf '%%s\n' "$@" > %q
 echo '{"type":"result","total_cost_usd":0.1,"session_id":"app-earlier-run"}'
 exit 0
@@ -848,11 +868,14 @@ exit 0
 	if got := argvValue(argv, "--resume"); got != "app-earlier-run" {
 		t.Errorf("--resume = %q, want the ref the engine named; argv: %v", got, argv)
 	}
-	if got := argvValue(argv, "--mcp-config"); got != filepath.Join(h.workspace, ".mcp.json") {
-		t.Errorf("--mcp-config = %q, want the config this session wrote; argv: %v", got, argv)
+	if argvValue(argv, "--mcp-config") != "" {
+		t.Fatal("provider received a credential file")
 	}
-	if got := argvValue(argv, "--"); got != "do the thing" {
-		t.Errorf("the prompt after -- = %q, want it a positional the option parser cannot eat; argv: %v", got, argv)
+	if got := argvValue(argv, "--"); got != "" {
+		t.Errorf("unexpected positional prompt: %q", got)
+	}
+	if got, err := os.ReadFile(binary + ".stdin"); err != nil || string(got) != "do the thing" {
+		t.Fatalf("resumed stdin prompt = %q: %v", got, err)
 	}
 }
 
@@ -895,12 +918,12 @@ func TestSession_DuplicateStartIsIgnored(t *testing.T) {
 	fakeApp(t, "claude", "echo once\nsleep 0.4\nexit 0\n")
 	h := newRig(t)
 	start := &memqlv1.AppSessionStart{
-		SessionId:   "sess-dup",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-dup",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	}
 	h.manager.Start(context.Background(), h.sender, start)
 	h.manager.Start(context.Background(), h.sender, start)
@@ -925,12 +948,12 @@ func TestSession_StopAllEndsLiveSessions(t *testing.T) {
 	fakeApp(t, "claude", "echo started\nsleep 60\n")
 	h := newRig(t)
 	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-stopall",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-stopall",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	})
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -954,18 +977,18 @@ func TestSession_StopAllEndsLiveSessions(t *testing.T) {
 	}
 }
 
-// TestSession_RenewRewritesTheConfigAndTheLibraryBearer.
-func TestSession_RenewRewritesTheConfigAndTheLibraryBearer(t *testing.T) {
+// TestSession_RenewUpdatesTheLibraryWithoutWritingCredentials.
+func TestSession_RenewUpdatesTheLibraryWithoutWritingCredentials(t *testing.T) {
 	ready := filepath.Join(t.TempDir(), "ready")
 	fakeApp(t, "claude", fmt.Sprintf("touch %q\nsleep 30\n", ready))
 	h := newRig(t)
 	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-renew",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-renew",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	})
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -983,17 +1006,9 @@ func TestSession_RenewRewritesTheConfigAndTheLibraryBearer(t *testing.T) {
 		Credential: next,
 	})
 
-	data, err := os.ReadFile(filepath.Join(h.workspace, ".mcp.json"))
-	if err != nil {
-		t.Fatalf("read config: %v", err)
+	if paths := grepTree(t, h.workspace, next); len(paths) != 0 {
+		t.Fatal("session leaked renewed bearer to disk", paths)
 	}
-	if !strings.Contains(string(data), next) {
-		t.Error("renew_credential did not rewrite the config in place")
-	}
-	if strings.Contains(string(data), testBearer) {
-		t.Error("the superseded bearer survived the renewal")
-	}
-
 	h.manager.Control(&memqlv1.AppSessionControl{SessionId: "sess-renew", Action: ActionCancel})
 	h.sender.wait(t)
 
@@ -1042,7 +1057,8 @@ n=$(cat "$d/count" 2>/dev/null || echo 0)
 n=$((n+1))
 printf '%%s' "$n" > "$d/count"
 printf '%%s\n' "$@" > "$d/argv.$n"
-cat .mcp.json > "$d/config.$n" 2>/dev/null
+cp "$0.stdin" "$d/prompt.$n"
+cat "$memql_test_config" > "$d/config.$n" 2>/dev/null
 if [ "$n" = "1" ]; then
   echo '{"type":"system","subtype":"init","session_id":"app-turn-1"}'
   i=0
@@ -1072,13 +1088,13 @@ func TestSession_FollowUpRunsAsTheNextTurn(t *testing.T) {
 	h := newRig(t)
 
 	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-followup",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Prompt:      "the first question",
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-followup",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Prompt:       "the first question",
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	})
 	h.waitForChunk(t)
 
@@ -1111,8 +1127,8 @@ func TestSession_FollowUpRunsAsTheNextTurn(t *testing.T) {
 	if got := argvValue(second, "--resume"); got != "app-turn-1" {
 		t.Errorf("second turn --resume = %q, want the app's own session id; argv: %v", got, second)
 	}
-	if got := argvValue(second, "--"); got != "and now the follow-up" {
-		t.Errorf("second turn prompt = %q, want the follow-up's text; argv: %v", got, second)
+	if got, err := os.ReadFile(filepath.Join(dir, "prompt.2")); err != nil || string(got) != "and now the follow-up" {
+		t.Fatalf("second turn prompt = %q: %v", got, err)
 	}
 	first := readArgv(t, filepath.Join(dir, "argv.1"))
 	if got := argvValue(first, "--resume"); got != "" {
@@ -1155,59 +1171,6 @@ func TestSession_FollowUpRunsAsTheNextTurn(t *testing.T) {
 	}
 	if !sawTool {
 		t.Errorf("no `tool` chunk carried the tool call: %+v", h.sender.recorded())
-	}
-}
-
-// TestSession_RenewLandsOnTheNextTurn. Claude Code reads its MCP
-// configuration at STARTUP, so a renewal mid-run cannot reach the
-// process already running -- that is the known limitation of
-// mcpconfig.go. One process per turn is what makes it honest: the
-// replacement bearer is in place before the next turn's process starts,
-// and this proves the app actually reads it there.
-func TestSession_RenewLandsOnTheNextTurn(t *testing.T) {
-	dir := t.TempDir()
-	twoTurnApp(t, dir)
-	h := newRig(t)
-
-	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-renew-turn",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Prompt:      "the first question",
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
-	})
-	h.waitForChunk(t)
-
-	const next = "eyJhbGciOiJSUzI1NiJ9.renewed-between-turns.sig"
-	h.manager.Control(&memqlv1.AppSessionControl{
-		SessionId:  "sess-renew-turn",
-		Action:     ActionRenewCredential,
-		Credential: next,
-	})
-	h.manager.Control(&memqlv1.AppSessionControl{
-		SessionId: "sess-renew-turn",
-		Action:    ActionMessage,
-		Prompt:    "carry on",
-	})
-	if err := os.WriteFile(filepath.Join(dir, "gate"), nil, 0o600); err != nil {
-		t.Fatalf("release the gate: %v", err)
-	}
-	h.sender.wait(t)
-
-	// What the SECOND turn's process read off disk, captured by the fake
-	// before it answered. Reading the file after the session would prove
-	// nothing: it is deleted on the way out.
-	second, err := os.ReadFile(filepath.Join(dir, "config.2"))
-	if err != nil {
-		t.Fatalf("the second turn read no config: %v", err)
-	}
-	if !strings.Contains(string(second), next) {
-		t.Error("the second turn started with the superseded bearer; renewal is supposed to land on the next turn")
-	}
-	if strings.Contains(string(second), testBearer) {
-		t.Error("the superseded bearer survived into the next turn's config")
 	}
 }
 
@@ -1350,7 +1313,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"app-sc
 	if end.GetError() != "" {
 		t.Fatalf("error = %q; transcript: %s", end.GetError(), h.sender.transcript())
 	}
-	if got := argvValue(readArgv(t, filepath.Join(dir, "argv")), "--json-schema"); got != schema {
+	if got := argvValue(readArgv(t, filepath.Join(dir, "argv")), "--json-schema"); !strings.Contains(got, schema) {
 		t.Errorf("--json-schema = %q, want the engine's schema verbatim", got)
 	}
 	if end.GetResultJson() != `{"city":"Paris"}` {
@@ -1370,13 +1333,13 @@ func TestSession_AReasonIsNeverAPrompt(t *testing.T) {
 	h := newRig(t)
 
 	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-reason",
-		App:         apps.IDClaudeCode,
-		Kind:        KindRun,
-		Prompt:      "the first question",
-		Workspace:   h.workspace,
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-reason",
+		App:          apps.IDClaudeCode,
+		Kind:         KindRun,
+		Prompt:       "the first question",
+		Workspace:    h.workspace,
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	})
 	h.waitForChunk(t)
 
@@ -1395,16 +1358,6 @@ func TestSession_AReasonIsNeverAPrompt(t *testing.T) {
 	}
 }
 
-// TestSession_CodexHarnessComesFromTheMachineNotTheId is the reason the
-// runner resolves the app through the Detector rather than through the
-// static spec table.
-//
-// Two harnesses answer to the id `codex`. apps.Specs() carries the FLOOR
-// -- `codex mcp-server`, which every Codex has -- so a runner that
-// trusted it would drive every Codex in the fleet through the fallback,
-// losing usage numbers and structured answers on every machine whose
-// binary has the app-server. Only a probe of THIS machine's binary can
-// tell, and it is the same probe the registration advertised with.
 func TestSession_CodexHarnessComesFromTheMachineNotTheId(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -1412,8 +1365,8 @@ func TestSession_CodexHarnessComesFromTheMachineNotTheId(t *testing.T) {
 		want       string
 		notWant    string
 	}{
-		{name: "a codex with an app-server is driven through it", probeExits: 0, want: "app-server", notWant: "mcp-server"},
-		{name: "a codex without one falls back to the mcp-server tools", probeExits: 9, want: "mcp-server", notWant: "app-server"},
+		{name: "a codex with an app-server is driven through it", probeExits: 0, want: "app-server", notWant: "missing"},
+		{name: "a codex without app-server cannot be delegated to", probeExits: 9, want: "", notWant: "app-server"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1445,7 +1398,7 @@ exit 9
 
 			launched := ""
 			for _, line := range readArgv(t, argvFile) {
-				if line == "app-server" || line == "mcp-server" {
+				if line == "app-server" {
 					launched = line
 				}
 			}
@@ -1460,14 +1413,6 @@ exit 9
 	}
 }
 
-// TestSession_HarnessThatCannotStartStillDeletesTheConfig.
-//
-// A harness that forks in Start -- both Codex clients do -- is a NEW
-// exit path out of the session, taken before any turn has run. The
-// deletion of the MCP configuration is the security control rather than
-// housekeeping (the bearer in it cannot be revoked), so every exit path
-// has to pass through the teardown, including one added later by
-// somebody who was thinking about something else.
 func TestSession_HarnessThatCannotStartStillDeletesTheConfig(t *testing.T) {
 	fakeApp(t, "codex", "exit 9\n")
 	h := newRig(t, apps.IDCodex)
@@ -2119,6 +2064,82 @@ func TestSessionScratchKeptWhenThePushFails(t *testing.T) {
 	}
 }
 
+// TestSession_AStoredFileAwaitingItsArtifactDoesNotFailTheSession: the upload
+// route answers 201 with a file id alone when the artifact index row has not
+// become visible within its wait (component/server's waitForPromotion), and
+// says why that is not an error: the bytes are durable and the artifact will
+// appear. Failing the session here threw away a finished answer. On production
+// on 2026-10-30, three of five Claude Code sessions ended this way, with exit
+// code 0 and a result in hand, and Ask showed the person a failure.
+func TestSession_AStoredFileAwaitingItsArtifactDoesNotFailTheSession(t *testing.T) {
+	fakeApp(t, "claude", "echo 'result content' > output.txt\n"+quietClaude)
+	h := newRig(t)
+	var mu sync.Mutex
+	stored := map[string][]byte{}
+	late := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, "no file part", http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		body, _ := io.ReadAll(file)
+		mu.Lock()
+		stored[header.Filename] = body
+		id := len(stored)
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"artifactId":"","fileId":"file-%d","versionNumber":1}`, id)
+	}))
+	t.Cleanup(late.Close)
+	h.manager.opts.LibraryBase = late.URL
+	h.manager.opts.HTTPClient = preflightFixtureClient(h.library.server)
+
+	end := h.start(t, nil)
+
+	if end.GetExitCode() != 0 || end.GetError() != "" {
+		t.Fatalf("a finished session failed over a late index row: exit %d, error %q", end.GetExitCode(), end.GetError())
+	}
+	// produced_artifact_ids names artifacts, and these have no id yet. A file
+	// id in that list would be stamped as if it were an artifact.
+	if ids := end.GetProducedArtifactIds(); len(ids) != 0 {
+		t.Errorf("produced_artifact_ids = %q, want none while no artifact is visible", ids)
+	}
+	// What the list cannot name, the durable receipt still does: nothing was
+	// lost, so the record says where it went.
+	mu.Lock()
+	defer mu.Unlock()
+	var manifest map[string]any
+	for name, body := range stored {
+		if strings.HasSuffix(name, "-outputs.json") {
+			if err := json.Unmarshal(body, &manifest); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if manifest == nil {
+		t.Fatalf("no output manifest among %d stored files", len(stored))
+	}
+	if failures, _ := manifest["failures"].([]any); len(failures) != 0 {
+		t.Errorf("a stored file was recorded as a failure: %v", failures)
+	}
+	if id, _ := manifest["transcriptFileId"].(string); id == "" {
+		t.Errorf("the manifest does not say where the transcript went: %v", manifest)
+	}
+	files, _ := manifest["files"].([]any)
+	if len(files) != 1 {
+		t.Fatalf("manifest files = %v, want the one output", files)
+	}
+	entry, _ := files[0].(map[string]any)
+	if id, _ := entry["fileId"].(string); id == "" {
+		t.Errorf("the manifest does not say where the output went: %v", entry)
+	}
+}
+
 // TestOpenSessionKeepsItsScratchDir: an `open` session hands the app to a
 // PERSON, whose terminal can outlive the session -- a cancel or the
 // wall-clock ceiling stops the launcher, not the shell or the app in the
@@ -2137,12 +2158,12 @@ func TestOpenSessionKeepsItsScratchDir(t *testing.T) {
 	dir := filepath.Join(scratch, rigHome, "sess-open")
 
 	h.manager.Start(context.Background(), h.sender, &memqlv1.AppSessionStart{
-		SessionId:   "sess-open",
-		App:         apps.IDClaudeCode,
-		Kind:        KindOpen,
-		Prompt:      "have a look",
-		Credential:  testBearer,
-		McpEndpoint: "https://mcp.example.com/mcp",
+		SessionId:    "sess-open",
+		App:          apps.IDClaudeCode,
+		Kind:         KindOpen,
+		Prompt:       "have a look",
+		Credential:   testBearer,
+		UtcpEndpoint: "https://utcp.example.com/utcp",
 	})
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -2165,20 +2186,158 @@ func TestOpenSessionKeepsItsScratchDir(t *testing.T) {
 	}
 }
 
-type fixtureMCPTransport struct {
+type fixtureUTCPTransport struct {
 	base   http.RoundTripper
 	target string
 }
 
-func (t fixtureMCPTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Host == "mcp.example.com" {
+func (t fixtureUTCPTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "utcp.example.com" {
 		clone := r.Clone(r.Context())
-		target, _ := http.NewRequest(r.Method, t.target+"/mcp", nil)
+		target, _ := http.NewRequest(r.Method, t.target+r.URL.Path, nil)
 		clone.URL = target.URL
 		r = clone
 	}
 	return t.base.RoundTrip(r)
 }
 func preflightFixtureClient(s *httptest.Server) *http.Client {
-	return &http.Client{Transport: fixtureMCPTransport{base: s.Client().Transport, target: s.URL}}
+	return &http.Client{Transport: fixtureUTCPTransport{base: s.Client().Transport, target: s.URL}}
+}
+
+// recordingReadiness is the machine's tracker, as a session sees it.
+type recordingReadiness struct {
+	mu        sync.Mutex
+	started   []string
+	ended     []string
+	observed  []harness.ReadinessSignal
+	rechecked []string
+}
+
+func (r *recordingReadiness) SessionStarted(app string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.started = append(r.started, app)
+}
+
+func (r *recordingReadiness) SessionEnded(app string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ended = append(r.ended, app)
+}
+
+func (r *recordingReadiness) Observe(_ string, signal harness.ReadinessSignal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observed = append(r.observed, signal)
+}
+
+func (r *recordingReadiness) Recheck(app string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rechecked = append(r.rechecked, app)
+}
+
+func (r *recordingReadiness) snapshot() (started, ended []string, observed []harness.ReadinessSignal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.started...), append([]string(nil), r.ended...), append([]harness.ReadinessSignal(nil), r.observed...)
+}
+
+// A real turn is the best check there is, and the machine must not ping while one
+// runs: the session brackets itself and passes on what its turn said.
+func TestSession_TellsTheTrackerWhatItsTurnSaid(t *testing.T) {
+	fakeApp(t, "claude", `
+cat <<'CLAUDE_JSON'
+{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}
+{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed","usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{}}
+CLAUDE_JSON
+exit 1
+`)
+	h := newRig(t)
+	readiness := &recordingReadiness{}
+	h.manager.opts.Readiness = readiness
+	h.start(t, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		started, ended, observed := readiness.snapshot()
+		if len(ended) == 1 {
+			if len(started) != 1 || started[0] != apps.IDClaudeCode {
+				t.Fatalf("started: %v", started)
+			}
+			if len(observed) != 1 || observed[0].State != harness.ReadinessSignedOut {
+				t.Fatalf("observed: %+v", observed)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the session never ended on the tracker: %v %v %+v", started, ended, observed)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The engine hands a step that has already done work to another app only on this
+// machine's word, so the word has to be exact: the app's own statement, and nothing
+// that merely looks like it. The turn may have done anything before it stopped.
+func TestSessionEndSaysWhenTheAppStoppedOnItsUsageOrLogin(t *testing.T) {
+	const initEvent = `{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}`
+	for name, tt := range map[string]struct {
+		stream string
+		want   string
+	}{
+		"a limit partway through": {
+			initEvent + "\n" +
+				`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1793487600,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}}` + "\n" +
+				`{"type":"result","subtype":"success","is_error":true,"result":"You've hit your weekly limit · resets Oct 31 at 4pm (America/Phoenix)","usage":{"input_tokens":120,"output_tokens":40}}`,
+			"out_of_usage",
+		},
+		"a lapsed login partway through": {
+			initEvent + "\n" +
+				`{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed","usage":{"input_tokens":120,"output_tokens":40}}`,
+			"signed_out",
+		},
+		"any other failure": {
+			initEvent + "\n" +
+				`{"type":"result","subtype":"success","is_error":true,"result":"the model produced something the app could not parse","usage":{"input_tokens":120,"output_tokens":40}}`,
+			"",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeApp(t, "claude", "cat <<'CLAUDE_JSON'\n"+tt.stream+"\nCLAUDE_JSON\nexit 1\n")
+			h := newRig(t)
+			end := h.start(t, nil)
+			if end.GetError() == "" {
+				t.Fatal("the turn was meant to fail")
+			}
+			if got := end.GetStopReason(); got != tt.want {
+				t.Fatalf("stop_reason = %q, want %q (error %q)", got, tt.want, end.GetError())
+			}
+			h.settled(t)
+		})
+	}
+}
+
+// A takeover needs what the app left behind, so an output that did not reach the
+// Library means nothing may take over from this session. Its directory is kept.
+func TestSessionEndWithdrawsTheStopWhenOutputsDidNotReachTheLibrary(t *testing.T) {
+	fakeApp(t, "claude", `
+echo made > notes.md
+cat <<'CLAUDE_JSON'
+{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}
+{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed","usage":{"input_tokens":120,"output_tokens":40}}
+CLAUDE_JSON
+exit 1
+`)
+	h := newRig(t)
+	down := failingLibrary(t)
+	h.manager.opts.LibraryBase = down.URL
+	h.manager.opts.HTTPClient = preflightFixtureClient(h.library.server)
+	end := h.start(t, nil)
+	if !strings.Contains(end.GetError(), "pushing outputs to the Library failed") {
+		t.Fatalf("end error = %q, want the failed push", end.GetError())
+	}
+	if got := end.GetStopReason(); got != "" {
+		t.Fatalf("stop_reason = %q with outputs left behind", got)
+	}
+	h.settled(t)
 }

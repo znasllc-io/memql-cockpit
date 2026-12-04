@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // library.go moves a session's inputs in and its outputs back out
@@ -48,8 +50,13 @@ const (
 	// coding agent is a build directory somebody forgot to exclude.
 	maxPushFileBytes int64 = 64 << 20
 
-	// maxPushFiles bounds how many produced files one session pushes.
+	// maxPushFiles bounds Library output uploads; larger sets are bundled.
 	maxPushFiles = 32
+	// Bound archive metadata independently of the number of Library requests.
+	maxOutputEntries = 4096
+	// Bound aggregate uploads too: 32 individually legal files need not be
+	// two GiB of evidence. Omitted candidates remain in the retention manifest.
+	maxPushTotalBytes int64 = 128 << 20
 )
 
 // pushExcludedDirs never travel back as artifacts. These are caches and
@@ -284,17 +291,19 @@ func downloadFileName(resp *http.Response, id string) string {
 	return "artifact"
 }
 
-// PushResult is one uploaded artifact.
+// PushResult is one stored file. ArtifactId is empty when the file is stored but
+// its index row was not visible yet when the server answered; FileId names it
+// either way.
 type PushResult struct {
 	ArtifactId string `json:"artifactId"`
 	FileId     string `json:"fileId"`
 }
 
-// Push uploads one file and returns its artifact id.
-func (l *Library) Push(ctx context.Context, path, name string) (string, error) {
+// Push uploads one file and says where it went.
+func (l *Library) Push(ctx context.Context, path, name string) (PushResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("library: push %s: %w", filepath.Base(path), err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", filepath.Base(path), err)
 	}
 	defer f.Close()
 	return l.pushReader(ctx, f, name)
@@ -302,37 +311,44 @@ func (l *Library) Push(ctx context.Context, path, name string) (string, error) {
 
 // PushBytes uploads an in-memory body -- the transcript path, which never
 // needs to touch disk.
-func (l *Library) PushBytes(ctx context.Context, body []byte, name string) (string, error) {
+func (l *Library) PushBytes(ctx context.Context, body []byte, name string) (PushResult, error) {
 	return l.pushReader(ctx, bytes.NewReader(body), name)
 }
 
-func (l *Library) pushReader(ctx context.Context, r io.Reader, name string) (string, error) {
+func (l *Library) pushReader(ctx context.Context, r io.Reader, name string) (PushResult, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
+	}
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
-	part, err := writer.CreateFormFile(libraryFormFileKey, name)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": libraryFormFileKey, "filename": name}))
+	header.Set("Content-Type", producedContentType(name, data))
+	part, err := writer.CreatePart(header)
 	if err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
-	if _, err := io.Copy(part, r); err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+	if _, err := part.Write(data); err != nil {
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
 	if err := writer.WriteField(libraryFormNameKey, name); err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
 	if err := writer.Close(); err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.baseURL+"/artifacts", &buf)
 	if err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+l.bearer())
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := l.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("library: push %s: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: %w", name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
@@ -341,16 +357,60 @@ func (l *Library) pushReader(ctx context.Context, r io.Reader, name string) (str
 		// and a run that pulled its inputs fine and then failed to push
 		// its output reported the two halves of one expiry as two
 		// unrelated problems.
-		return "", pushStatusError(name, resp)
+		return PushResult{}, pushStatusError(name, resp)
 	}
 	var out PushResult
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("library: push %s: decode response: %w", name, err)
+		return PushResult{}, fmt.Errorf("library: push %s: decode response: %w", name, err)
 	}
-	if strings.TrimSpace(out.ArtifactId) == "" {
-		return "", fmt.Errorf("library: push %s: server returned no artifact id", name)
+	// A FILE ID ALONE IS A STORED FILE, NOT A FAILED PUSH. The upload route waits
+	// a bounded time for the automation that promotes a file to an artifact, then
+	// answers 201 with the file id alone, because the bytes are durable and the
+	// artifact will appear (component/server's waitForPromotion). Reading that as
+	// a failure failed sessions that had already finished their work: on
+	// production on 2026-10-30, three of five Claude Code sessions, each with exit
+	// code 0 and a result, while the lookup behind that wait took 0.8 to 4.5
+	// seconds against its 3-second budget. An answer naming neither id proves
+	// nothing was stored, so that one stays an error.
+	out.ArtifactId, out.FileId = strings.TrimSpace(out.ArtifactId), strings.TrimSpace(out.FileId)
+	if out.ArtifactId == "" && out.FileId == "" {
+		return PushResult{}, fmt.Errorf("library: push %s: server named neither an artifact nor a file", name)
 	}
-	return out.ArtifactId, nil
+	return out, nil
+}
+
+// The Library honors an explicit part type. CreateFormFile's octet-stream
+// default therefore stranded JSON manifests and logs behind the binary-reader
+// gate. Classify the existing bytes here; never rewrite them or relax that gate.
+// A filename alone cannot turn binary data into text, and a 512-byte sniff can
+// miss a binary suffix, so text declarations require the whole body to be UTF-8
+// without binary control bytes. Recognized binary signatures keep their type.
+// This is a format hint, not trust, schema validation or an indexing guarantee.
+func producedContentType(name string, data []byte) string {
+	if len(data) == 0 {
+		return "application/octet-stream"
+	}
+	sniffed := http.DetectContentType(data)
+	if !strings.HasPrefix(sniffed, "text/") {
+		return sniffed
+	}
+	if !utf8.Valid(data) {
+		return "application/octet-stream"
+	}
+	for _, b := range data {
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' || b == 0x7f {
+			return "application/octet-stream"
+		}
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".json":
+		if json.Valid(data) {
+			return "application/json"
+		}
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	}
+	return sniffed
 }
 
 // The multipart field names the Library's upload route reads.
@@ -364,6 +424,7 @@ type producedFile struct {
 	path string
 	rel  string
 	size int64
+	info os.FileInfo
 }
 
 // collectProduced walks the workspace for files the run created or
@@ -372,16 +433,37 @@ type producedFile struct {
 // Bounded on purpose, and the caller LOGS what was dropped. A silent
 // truncation reads downstream as "this is everything the run produced",
 // which is the one thing a record must never be wrong about.
-func collectProduced(workspace string, before map[string]fileStamp) ([]producedFile, []string) {
+func collectProduced(workspace string, before map[string]fileStamp, writes ...map[string]bool) ([]producedFile, []string) {
 	var out []producedFile
 	var skipped []string
+	inputs := map[string]bool{}
+	explicit := map[string]bool{}
+	for _, paths := range writes {
+		for path := range paths {
+			explicit[path] = true
+		}
+	}
 
 	_ = filepath.WalkDir(workspace, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s (cannot inspect output: %v)", path, err))
 			return nil
 		}
 		name := d.Name()
 		if d.IsDir() {
+			if isBrowserRuntimeDir(path) {
+				return filepath.SkipDir
+			}
+			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+				files, err := repositoryInputs(path)
+				if err != nil {
+					skipped = append(skipped, fmt.Sprintf("%s (cannot distinguish checkout inputs from outputs: %v)", path, err))
+					return filepath.SkipDir
+				}
+				for file := range files {
+					inputs[file] = true
+				}
+			}
 			if path == workspace {
 				return nil
 			}
@@ -394,7 +476,7 @@ func collectProduced(workspace string, before map[string]fileStamp) ([]producedF
 			}
 			return nil
 		}
-		if name == ".mcp.json" || strings.HasSuffix(name, backupSuffix) {
+		if name == ".git" || name == ".mcp.json" || strings.HasSuffix(name, backupSuffix) {
 			return nil
 		}
 		info, statErr := d.Info()
@@ -408,25 +490,36 @@ func collectProduced(workspace string, before map[string]fileStamp) ([]producedF
 		if prior, existed := before[rel]; existed && prior.matches(info) {
 			return nil
 		}
+		// A checkout or branch switch changes timestamps without authoring
+		// evidence. Only dirty files or recorded writes override repository input.
+		if inputs[path] && !explicit[path] {
+			return nil
+		}
 		if info.Size() > maxPushFileBytes {
 			skipped = append(skipped, fmt.Sprintf("%s (%d bytes, over the %d-byte per-file cap)",
 				rel, info.Size(), maxPushFileBytes))
 			return nil
 		}
-		out = append(out, producedFile{path: path, rel: rel, size: info.Size()})
+		out = append(out, producedFile{path: path, rel: rel, size: info.Size(), info: info})
 		return nil
 	})
 
 	// Deterministic order, so two runs that produced the same files
 	// report their ids in the same order.
 	sort.Slice(out, func(i, j int) bool { return out[i].rel < out[j].rel })
-	if len(out) > maxPushFiles {
-		for _, f := range out[maxPushFiles:] {
-			skipped = append(skipped, fmt.Sprintf("%s (over the %d-file cap)", f.rel, maxPushFiles))
+	var selected []producedFile
+	var bytes int64
+	for _, f := range out {
+		if len(selected) >= maxOutputEntries {
+			skipped = append(skipped, fmt.Sprintf("%s (over the %d-file cap)", f.rel, maxOutputEntries))
+		} else if f.size > maxPushTotalBytes-bytes {
+			skipped = append(skipped, fmt.Sprintf("%s (%d bytes, over the %d-byte total cap)", f.rel, f.size, maxPushTotalBytes))
+		} else {
+			selected = append(selected, f)
+			bytes += f.size
 		}
-		out = out[:maxPushFiles]
 	}
-	return out, skipped
+	return selected, skipped
 }
 
 // artifactName flattens a workspace-relative path into one path segment.
@@ -469,7 +562,7 @@ func snapshotWorkspace(workspace string) map[string]fileStamp {
 			return nil
 		}
 		if d.IsDir() {
-			if path != workspace && (pushExcludedDirs[d.Name()] || d.Name() == ".memql-session") {
+			if isBrowserRuntimeDir(path) || (path != workspace && (pushExcludedDirs[d.Name()] || d.Name() == ".memql-session")) {
 				return filepath.SkipDir
 			}
 			return nil

@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,9 +63,6 @@ func TestListWorkspaceLeavesTheSessionOut(t *testing.T) {
 	writeFile(t, pristine, ".mcp.json", "the person's own")
 	writeFile(t, pristine, "app.go", "package app")
 
-	// The same workspace as a Claude Code session sees it: the person's
-	// .mcp.json moved aside, the cockpit's written in its place, and the
-	// session directory beside them.
 	writeFile(t, session, ".mcp.json"+backupSuffix, "the person's own")
 	writeFile(t, session, ".mcp.json", "the cockpit's, with the bearer")
 	writeFile(t, session, "app.go", "package app")
@@ -239,15 +239,40 @@ func TestToolchainNeverRunsAMacShimWithoutTheDeveloperTools(t *testing.T) {
 // printed, instead of waiting on the pipe.
 func TestRunToolVersionDoesNotWaitOnAChildHoldingItsOutput(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "lingers")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 5 &\necho 'lingers 1.2.3'\n"), 0o755); err != nil {
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > \"$0.pid\"\necho 'lingers 1.2.3'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	out, err := runToolVersion(context.Background(), bin, []string{"--version"})
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("the probe waited %v on a child holding its output", elapsed)
-	}
 	if err != nil || strings.TrimSpace(out) != "lingers 1.2.3" {
 		t.Errorf("= %q, %v, want the version it printed", out, err)
 	}
+	data, err := os.ReadFile(bin + ".pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q: %v", data, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	// Inspect whether the child was stopped, independent of scheduler load.
+	// Zombies have exited and only await reaping by their new parent.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			return
+		}
+		out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
+		if err != nil {
+			if exited, ok := err.(*exec.ExitError); ok && exited.ExitCode() == 1 {
+				return
+			}
+			t.Fatalf("inspect child process: %v", err)
+		}
+		if strings.HasPrefix(strings.TrimSpace(string(out)), "Z") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("version probe left child %d running", pid)
 }

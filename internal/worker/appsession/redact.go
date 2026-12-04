@@ -2,24 +2,8 @@ package appsession
 
 import (
 	"bytes"
-	"io"
-	"os"
 	"sync"
 )
-
-// redact.go keeps the session bearer out of the transcript.
-//
-// The transcript is persisted on the engine side and rendered in the
-// portal, so a chunk carrying the credential publishes it to everywhere
-// that record reaches. The app can echo its own configuration for
-// entirely reasonable reasons -- a debug flag, an error message quoting
-// the file it failed to parse, `claude mcp list` -- and none of those are
-// misbehaviour worth blocking. Redacting on the way out is what makes
-// them harmless.
-//
-// Renewal means there is more than one secret to hide: a chunk buffered
-// before a renewal can still carry the previous bearer, so every
-// credential the session has ever held stays in the set.
 
 // redactedMarker replaces a credential in outgoing bytes. It is visible
 // on purpose: a reader should be able to tell that something was removed,
@@ -195,21 +179,4 @@ func (s *secretScan) Write(p []byte) (int, error) {
 		s.tail = joined
 	}
 	return len(p), nil
-}
-
-// holdsFile reports whether the file at path carries any credential.
-func (r *redactor) holdsFile(path string) (bool, error) {
-	scan := r.scanner()
-	if scan == nil {
-		return false, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	if _, err := io.Copy(scan, f); err != nil {
-		return false, err
-	}
-	return scan.found, nil
 }

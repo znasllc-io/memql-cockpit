@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/znasllc-io/memql-cockpit/internal/worker/processprobe"
+
 	"github.com/znasllc-io/memql-cockpit/internal/worker/apps"
 	"github.com/znasllc-io/memql-cockpit/internal/worker/harness"
 )
@@ -88,9 +90,9 @@ func (s *session) fingerprint(ctx context.Context, spec apps.Spec, workspace str
 		// The environment the APP gets: the worker's, with the session's
 		// own additions last, the way startChildStdin builds it.
 		Variables: fingerprintVariables(harness.FingerprintVariables(spec.Harness),
-			append(os.Environ(), s.mcpEnv()...)),
+			append(os.Environ(), s.providerEnv()...)),
 	}
-	config, backup := s.mcpPaths()
+	config, backup := s.providerPaths()
 	var listing workspaceListing
 	var listErr error
 	var wg sync.WaitGroup
@@ -121,13 +123,11 @@ func (s *session) fingerprint(ctx context.Context, spec apps.Spec, workspace str
 	return fp
 }
 
-// mcpPaths is where the session's MCP configuration sits and, when a
-// person's own was moved aside for it, where theirs went.
-func (s *session) mcpPaths() (config, backup string) {
+func (s *session) providerPaths() (config, backup string) {
 	s.mu.Lock()
-	mcp := s.mcp
+	provider := s.provider
 	s.mu.Unlock()
-	return mcp.paths()
+	return provider.paths()
 }
 
 // fingerprintVariables records each named variable as set-or-not plus a
@@ -229,7 +229,7 @@ func listWorkspace(root, configPath, backupPath string, limit int) (workspaceLis
 		}
 		if d.IsDir() {
 			lines = append(lines, "d "+rel+"/")
-			if pushExcludedDirs[d.Name()] {
+			if pushExcludedDirs[d.Name()] || isBrowserRuntimeDir(path) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -420,6 +420,8 @@ func (t *toolchain) version(ctx context.Context, p toolProbe) (string, bool) {
 // wait on the pipe long after the deadline it was given.
 func runToolVersion(ctx context.Context, bin string, args []string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	processprobe.Configure(cmd)
+	defer processprobe.Terminate(cmd)
 	cmd.Dir = string(filepath.Separator)
 	cmd.WaitDelay = toolProbeWaitDelay
 	out, err := cmd.Output()

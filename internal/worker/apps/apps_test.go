@@ -17,14 +17,13 @@ func TestHarnessWordsMirrorTheWire(t *testing.T) {
 	cases := map[string]string{
 		HarnessClaudeHeadless: "claude-headless",
 		HarnessCodexAppServer: "codex-app-server",
-		HarnessCodexMCP:       "codex-mcp",
 	}
 	for got, want := range cases {
 		if got != want {
 			t.Errorf("harness word = %q, want %q", got, want)
 		}
 	}
-	if len(cases) != 3 {
+	if len(cases) != 2 {
 		t.Fatalf("two harness words collided into one: %v", cases)
 	}
 }
@@ -38,7 +37,6 @@ func TestSpecs_EveryAppDeclaresADrivableHarness(t *testing.T) {
 	known := map[string]bool{
 		HarnessClaudeHeadless: true,
 		HarnessCodexAppServer: true,
-		HarnessCodexMCP:       true,
 	}
 	for _, s := range Specs() {
 		if s.Harness == "" {
@@ -74,33 +72,25 @@ func TestSpecs_ClaudeCodeIsAlwaysHeadless(t *testing.T) {
 	}
 }
 
-// TestSpecs_CodexFloorIsTheFallbackHarness is the fail-closed direction,
-// and it is the whole reason the descriptor exists.
-//
-// Two harnesses answer to the id `codex`. The spec carries the one that
-// works on EVERY Codex (the mcp-server tool pair); the machine's own
-// binary is what upgrades it to the app-server. Carrying the app-server
-// here instead would have a cockpit whose Codex predates it advertise a
-// protocol nothing on that machine speaks, and the session would die at
-// Start after the engine had already routed a turn to it.
-//
-// StructuredResult is false at the floor for the same reason: the
-// mcp-server tools return a transcript, not an answer against a schema.
-// An over-claim here surfaces as a parse failure in the engine's
-// structured path, three layers away, naming nothing on this machine.
-func TestSpecs_CodexFloorIsTheFallbackHarness(t *testing.T) {
-	spec, ok := SpecFor(IDCodex)
-	if !ok {
-		t.Fatal("codex is not in the closed set")
+func TestStaticCodexSpecIdentifiesThePolicyHarness(t *testing.T) {
+	spec, _ := SpecFor(IDCodex)
+	if spec.Harness != HarnessCodexAppServer {
+		t.Fatalf("codex policy catalog: %q", spec.Harness)
 	}
-	if spec.Harness != HarnessCodexMCP {
-		t.Errorf("floor harness = %q, want the fallback %q", spec.Harness, HarnessCodexMCP)
+}
+
+func TestInferenceOnlyIsDeclaredOnlyByHarnessesThatHonourIt(t *testing.T) {
+	claude, _ := SpecFor(IDClaudeCode)
+	if !claude.InferenceOnly {
+		t.Error("claude-headless honours inference-only turns and must say so")
 	}
-	if spec.StructuredResult {
-		t.Error("the mcp-server tool pair returns no schema'd answer; claiming one is an over-claim the engine cannot detect")
+	codex, _ := SpecFor(IDCodex)
+	if !codex.InferenceOnly {
+		t.Error("Codex app-server should support inference-only mode")
 	}
-	if !spec.FollowUps {
-		t.Error("codex-reply continues a thread by id, which is what a follow-up is")
+	upgraded, _, _ := codex.harnessUpgrade()
+	if !upgraded.InferenceOnly {
+		t.Error("the codex app-server honours inference-only turns and must say so")
 	}
 }
 

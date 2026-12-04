@@ -1,4 +1,9 @@
 <p align="center">
+
+The maintained worker lives in the [MemQL monorepo](https://github.com/znasllc-io/memql/tree/main/cockpit).
+This source checkout expects the matching engine in `../memql`. Tool-enabled
+sessions require an engine with the UTCP 1.1.0 manual at `/utcp`.
+
   <img src="assets/logo.svg" alt="MemQL Cockpit" width="500">
 </p>
 
